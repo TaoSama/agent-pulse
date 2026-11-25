@@ -224,7 +224,8 @@ final class OrbWindowController {
             ("Codex CLI", breakdown.codexCLI, 1),
             ("Claude CLI", breakdown.claudeCLI, 2),
             ("Claude Desktop", breakdown.claudeDesktop, 3),
-            ("Antigravity", breakdown.antigravity, 4)
+            ("Antigravity Desktop", breakdown.antigravityDesktop, 4),
+            ("Antigravity CLI", breakdown.antigravityCLI, 5)
         ]
         let items = candidates
             .filter { $0.1.present && ($0.1.activeTasks ?? 0) > 0 }

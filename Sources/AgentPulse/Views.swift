@@ -448,7 +448,7 @@ private struct CompactMetric: View {
     }
 }
 
-/// 菜单栏来源网格，每行最多两个来源。
+/// 菜单栏来源网格，每行两个来源。
 private struct RuntimeSourceGrid: View {
     let breakdown: RuntimeTaskBreakdown
 
@@ -464,7 +464,11 @@ private struct RuntimeSourceGrid: View {
                 leftMetric: breakdown.claudeCLI,
                 right: ("Claude Desktop", breakdown.claudeDesktop)
             )
-            RuntimeSourceRow(leftTitle: "Antigravity", leftMetric: breakdown.antigravity)
+            RuntimeSourceRow(
+                leftTitle: "Antigravity Desktop",
+                leftMetric: breakdown.antigravityDesktop,
+                right: ("Antigravity CLI", breakdown.antigravityCLI)
+            )
         }
     }
 }
@@ -472,15 +476,13 @@ private struct RuntimeSourceGrid: View {
 private struct RuntimeSourceRow: View {
     let leftTitle: String
     let leftMetric: RuntimeTaskCategoryMetric
-    var right: (title: String, metric: RuntimeTaskCategoryMetric)?
+    let right: (title: String, metric: RuntimeTaskCategoryMetric)
 
     var body: some View {
         HStack(spacing: 10) {
             AgentCategoryCell(title: leftTitle, metric: leftMetric)
-            if let right {
-                Rectangle().fill(Color.white).frame(width: 1, height: 20)
-                AgentCategoryCell(title: right.title, metric: right.metric)
-            }
+            Rectangle().fill(Color.white).frame(width: 1, height: 20)
+            AgentCategoryCell(title: right.title, metric: right.metric)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

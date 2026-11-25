@@ -27,6 +27,8 @@ public enum RuntimeTaskCategory: String, Codable, Sendable, Equatable, CaseItera
     case claudeCLI
     case claudeDesktop
     case antigravity
+    case antigravityDesktop
+    case antigravityCLI
 }
 
 /// 单类运行时 task 的当前计数。`present` 表示该类当前是否有已打开的 task，
@@ -63,6 +65,8 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
     public let claudeCLI: RuntimeTaskCategoryMetric
     public let claudeDesktop: RuntimeTaskCategoryMetric
     public let antigravity: RuntimeTaskCategoryMetric
+    public let antigravityDesktop: RuntimeTaskCategoryMetric
+    public let antigravityCLI: RuntimeTaskCategoryMetric
 
     public var desktopActiveIsPartial: Bool { codexDesktop.quality != .complete }
 
@@ -75,13 +79,17 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
         codexCLI: RuntimeTaskCategoryMetric,
         claudeCLI: RuntimeTaskCategoryMetric,
         claudeDesktop: RuntimeTaskCategoryMetric,
-        antigravity: RuntimeTaskCategoryMetric = .unavailable
+        antigravity: RuntimeTaskCategoryMetric = .unavailable,
+        antigravityDesktop: RuntimeTaskCategoryMetric = .unavailable,
+        antigravityCLI: RuntimeTaskCategoryMetric = .unavailable
     ) {
         self.codexDesktop = codexDesktop
         self.codexCLI = codexCLI
         self.claudeCLI = claudeCLI
         self.claudeDesktop = claudeDesktop
         self.antigravity = antigravity
+        self.antigravityDesktop = antigravityDesktop
+        self.antigravityCLI = antigravityCLI
     }
 
     public init(from decoder: any Decoder) throws {
@@ -91,7 +99,9 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
             codexCLI: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .codexCLI),
             claudeCLI: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .claudeCLI),
             claudeDesktop: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .claudeDesktop),
-            antigravity: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravity) ?? .unavailable
+            antigravity: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravity) ?? .unavailable,
+            antigravityDesktop: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravityDesktop) ?? .unavailable,
+            antigravityCLI: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravityCLI) ?? .unavailable
         )
     }
 
@@ -624,7 +634,7 @@ public actor CodexRuntimeMetricsCollector {
         let codexCLIMetric: RuntimeTaskCategoryMetric
         let claudeCLIMetric: RuntimeTaskCategoryMetric
         let claudeDesktopMetric: RuntimeTaskCategoryMetric
-        let antigravityMetric: RuntimeTaskCategoryMetric
+        let antigravity: AntigravityTaskScanner.Result
         let processScanFailed: Bool
         let desktopTotal = accumulator.desktopTasks.count
         let desktopActive = activeSessionCount(in: accumulator.desktopTasks, now: sampledAt)
@@ -679,7 +689,7 @@ public actor CodexRuntimeMetricsCollector {
                 desktopRunning: claudeDesktopRunning,
                 now: sampledAt
             )
-            antigravityMetric = antigravityTasks.scan(
+            antigravity = antigravityTasks.scan(
                 databases: configuration.antigravitySummaryDatabases,
                 processes: processes,
                 now: sampledAt
@@ -689,15 +699,18 @@ public actor CodexRuntimeMetricsCollector {
             codexCLIMetric = .unavailable
             claudeCLIMetric = .unavailable
             claudeDesktopMetric = .unavailable
-            antigravityMetric = .unavailable
+            antigravity = .unavailable
             processScanFailed = true
         }
+        let antigravityMetric = antigravity.aggregate
         let breakdown = RuntimeTaskBreakdown(
             codexDesktop: desktopMetric,
             codexCLI: codexCLIMetric,
             claudeCLI: claudeCLIMetric,
             claudeDesktop: claudeDesktopMetric,
-            antigravity: antigravityMetric
+            antigravity: antigravityMetric,
+            antigravityDesktop: antigravity.desktop,
+            antigravityCLI: antigravity.cli
         )
         let totalTasks = sumAvailable([
             desktopMetric.totalTasks,

@@ -17,7 +17,7 @@
 
 ## ✨ 功能亮点
 
-- **任务分类统计**：Codex Desktop、Codex CLI、Claude CLI、Claude Desktop 与 Antigravity 的 total / active 分别统计，界面同时展示汇总结果。
+- **任务分类统计**：Codex、Claude 与 Antigravity 均按 Desktop 和 CLI 分别展示 total / active，界面同时展示汇总结果。
 - **实时 TPS 曲线**：每秒采样一次，180 秒滑窗 output-token 速率；看板保留总曲线并叠加真实分模型曲线，最新模型 TPS 在竖向图例中一位小数展示。
 - **趋势着色**：基于最近 15 分钟序列做线性回归，下降超阈值才判定为下降，其余视为稳定/上升，可在设置中互换涨跌配色。
 - **可拖动悬浮球**：跟随鼠标拖动到任意屏幕位置；单击弹出 task 概览，双击弹出 TPS 看板，点击外部自动收起。
@@ -106,7 +106,7 @@ flowchart TB
 | **Codex CLI** | 当前独立 `codex` 进程数（排除 `.app/Contents` helper） | 有存活进程且在当前 sessions 找到顶层 `codex_exec` 的最近 `task_started` rollout（不超过 total） |
 | **Claude CLI** | 存活且 basename 为 `claude` 的 PID，`kind=interactive`、`entrypoint=cli` 的匹配 registry | 仅 `status=busy` 计入；`idle` 与陈旧 registry 不计 |
 | **Claude Desktop** | Claude.app 运行时，`~/.claude/projects/**/*.jsonl` 中顶层 `entrypoint=claude-desktop-3p` 的 distinct session | 最近 5 分钟仍有活动，且尾部处于等待模型或仍在生成的会话 |
-| **Antigravity** | `~/.gemini/antigravity{,-cli,-ide}/conversation_summaries.db` 中有实际步骤的顶层会话，跨客户端按会话去重 | 相应客户端仍在运行且会话近期仍忙 |
+| **Antigravity Desktop / CLI** | `~/.gemini/antigravity{,-cli,-ide}/conversation_summaries.db` 中有实际步骤的顶层会话，IDE 归入 Desktop，跨客户端按会话去重 | 相应客户端仍在运行且会话近期仍忙 |
 
 - Codex 的 `archived_sessions` 与 `automations` 目录记录完全不参与 task 或 Completed 统计。
 - 进程退出后，CLI 的 total/active 会在下一次采样归零；未打开的 CLI 不统计。
