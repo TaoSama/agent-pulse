@@ -102,21 +102,51 @@ enum AntigravityUsageMetadata {
         var metadata = message.reader()
         while let field = try metadata.next() {
             guard field.number == 1, case let .bytes(range) = field.value else { continue }
-            var timestamp = message.reader(range)
-            var seconds: UInt64 = 0
-            var nanos: UInt64 = 0
-            while let time = try timestamp.next() {
-                switch (time.number, time.value) {
-                case (1, let .varint(value)): seconds = value
-                case (2, let .varint(value)): nanos = value
-                default: break
-                }
-            }
-            guard seconds > 0, seconds <= maximumTimestamp, nanos < 1_000_000_000
-            else { throw DecodeError.invalidUsage }
-            return Date(timeIntervalSince1970: Double(seconds) + Double(nanos) / 1_000_000_000)
+            return try date(message.reader(range))
         }
         throw DecodeError.invalidUsage
+    }
+
+    /// The first generated step carries the generation span. Later step updates
+    /// include tool execution and must not extend the token production interval.
+    static func generationInterval(_ bytes: Data) throws -> (start: Date, end: Date) {
+        let message = Message(bytes)
+        var metadata = message.reader()
+        var created: Date?
+        var started: Date?
+        var completed: Date?
+        while let field = try metadata.next() {
+            guard case let .bytes(range) = field.value else { continue }
+            switch field.number {
+            case 1: created = try date(message.reader(range))
+            // These fields may be missing or invalid independently on an
+            // older or partially persisted generation.
+            case 6: started = try? date(message.reader(range))
+            case 7: completed = try? date(message.reader(range))
+            default: break
+            }
+        }
+        guard let created else { throw DecodeError.invalidUsage }
+        let latest = completed.flatMap { $0 >= created ? $0 : nil }
+        let start = started.flatMap { $0 >= created ? $0 : nil }
+        let end = latest ?? start ?? created
+        return (min(start ?? end, end), end)
+    }
+
+    private static func date(_ field: FieldReader) throws -> Date {
+        var timestamp = field
+        var seconds: UInt64 = 0
+        var nanos: UInt64 = 0
+        while let time = try timestamp.next() {
+            switch (time.number, time.value) {
+            case (1, let .varint(value)): seconds = value
+            case (2, let .varint(value)): nanos = value
+            default: break
+            }
+        }
+        guard seconds > 0, seconds <= maximumTimestamp, nanos < 1_000_000_000
+        else { throw DecodeError.invalidUsage }
+        return Date(timeIntervalSince1970: Double(seconds) + Double(nanos) / 1_000_000_000)
     }
 
     private struct Message {

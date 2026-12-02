@@ -17,7 +17,7 @@
 
 ## ✨ 功能亮点
 
-- **任务分类统计**：Codex Desktop、Codex CLI、Claude CLI、Claude Desktop 与 Antigravity 的 total / active 分别统计，界面同时展示汇总结果。
+- **任务分类统计**：Codex、Claude 与 Antigravity 均按 Desktop 和 CLI 分别展示 total / active，界面同时展示汇总结果。
 - **实时 TPS 曲线**：每秒采样一次，180 秒滑窗 output-token 速率；看板保留总曲线并叠加真实分模型曲线，最新模型 TPS 在竖向图例中一位小数展示。
 - **趋势着色**：基于最近 15 分钟序列做线性回归，下降超阈值才判定为下降，其余视为稳定/上升，可在设置中互换涨跌配色。
 - **可拖动悬浮球**：跟随鼠标拖动到任意屏幕位置；单击弹出 task 概览，双击弹出 TPS 看板，点击外部自动收起。
@@ -106,7 +106,7 @@ flowchart TB
 | **Codex CLI** | 当前独立 `codex` 进程数（排除 `.app/Contents` helper） | 有存活进程且在当前 sessions 找到顶层 `codex_exec` 的最近 `task_started` rollout（不超过 total） |
 | **Claude CLI** | 存活且 basename 为 `claude` 的 PID，`kind=interactive`、`entrypoint=cli` 的匹配 registry | 仅 `status=busy` 计入；`idle` 与陈旧 registry 不计 |
 | **Claude Desktop** | Claude.app 运行时，`~/.claude/projects/**/*.jsonl` 中顶层 `entrypoint=claude-desktop-3p` 的 distinct session | 最近 5 分钟仍有活动，且尾部处于等待模型或仍在生成的会话 |
-| **Antigravity** | `~/.gemini/antigravity{,-cli,-ide}/conversation_summaries.db` 中有实际步骤的顶层会话，跨客户端按会话去重 | 相应客户端仍在运行且会话近期仍忙 |
+| **Antigravity Desktop / CLI** | `~/.gemini/antigravity{,-cli,-ide}/conversation_summaries.db` 中有实际步骤的顶层会话，IDE 归入 Desktop，跨客户端按会话去重 | 相应客户端仍在运行且会话近期仍忙 |
 
 - Codex 的 `archived_sessions` 与 `automations` 目录记录完全不参与 task 或 Completed 统计。
 - 进程退出后，CLI 的 total/active 会在下一次采样归零；未打开的 CLI 不统计。
@@ -116,7 +116,7 @@ flowchart TB
 
 ## 📈 TPS 与趋势口径
 
-- **窗口**：汇总 Codex Desktop、Codex CLI 与 Claude CLI（递归读取 `~/.claude/projects/**/*.jsonl`）最近 180 秒的 output/completion token，除以固定分母 180；不计 input、cached input 或 reasoning token。
+- **窗口**：汇总 Codex、Claude 和 Antigravity 最近 180 秒的可见输出 token，除以固定分母 180。排除输入、缓存和推理 token。
 - **采样**：每秒一次，固定显示一位小数。
 - **摊分**：累计 output 计数先做相邻差分，计数器下降时只重建基线；两次观测之间的增量按与 180 秒窗口的重叠比例线性摊分，避免末秒假尖峰。
 - **状态**：区分 `live` / `zero` / `no_data` / `stale` / `unavailable`；最后一个有效 output 信号超过 5 分钟即为 `stale`。
@@ -148,7 +148,7 @@ open dist/AgentPulse.app
 ## 🪙 Token 统计与可选上报
 
 - 本地扫描 `~/.codex/sessions/**/*.jsonl` 与 `~/.claude/projects/**/*.jsonl`，事件追加写入独立 SQLite，并聚合为 30 分钟 bucket。
-- Antigravity 从上述目录的 `conversations/*.db` 读取原生生成元数据，按模型调用去重并分别记录可见输出、推理和缓存 Token。常规扫描会把结果合并进本地账本，开启上报后随账本同步。当前版本的实时 TPS 仍来自 Codex 和 Claude。
+- Antigravity 从上述目录的 `conversations/*.db` 读取原生生成元数据，按模型调用去重并分别记录可见输出、推理和缓存 Token。常规扫描会把结果合并进本地账本，开启上报后随账本同步。实时 TPS 使用 SQLite 写入的生成样本，并按可用的原生时间戳计算窗口内的可见输出速率。
 - 菜单 Token 卡支持日 / 月 / 年 / 全部四个窗口；每个窗口展示总 Tokens、估算费用、缓存 / 新增、缓存命中率，卡片底部展示实时 TPS；无数据时不以 0 冒充。
 - Token 卡、分模型明细与 1 天 TPS 曲线会聚合账本中所有 hostname；canonical hostname 只约束本机新扫描数据的归属与上报身份，不过滤本地展示。
 - 只保存统计维度、token 计数、工具名称与调用次数、编辑增删行和 hash 后的 session/source-file 标识，不保存正文、标题、完整 cwd、工具参数、补丁内容或凭证。

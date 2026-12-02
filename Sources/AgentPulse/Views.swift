@@ -448,7 +448,7 @@ private struct CompactMetric: View {
     }
 }
 
-/// 菜单栏来源网格，每行最多两个来源。
+/// 菜单栏来源网格，每行两个来源。
 private struct RuntimeSourceGrid: View {
     let breakdown: RuntimeTaskBreakdown
 
@@ -464,7 +464,11 @@ private struct RuntimeSourceGrid: View {
                 leftMetric: breakdown.claudeCLI,
                 right: ("Claude Desktop", breakdown.claudeDesktop)
             )
-            RuntimeSourceRow(leftTitle: "Antigravity", leftMetric: breakdown.antigravity)
+            RuntimeSourceRow(
+                leftTitle: "Antigravity CLI",
+                leftMetric: breakdown.antigravityCLI,
+                right: ("Antigravity Desktop", breakdown.antigravityDesktop)
+            )
         }
     }
 }
@@ -472,15 +476,13 @@ private struct RuntimeSourceGrid: View {
 private struct RuntimeSourceRow: View {
     let leftTitle: String
     let leftMetric: RuntimeTaskCategoryMetric
-    var right: (title: String, metric: RuntimeTaskCategoryMetric)?
+    let right: (title: String, metric: RuntimeTaskCategoryMetric)
 
     var body: some View {
         HStack(spacing: 10) {
             AgentCategoryCell(title: leftTitle, metric: leftMetric)
-            if let right {
-                Rectangle().fill(Color.white).frame(width: 1, height: 20)
-                AgentCategoryCell(title: right.title, metric: right.metric)
-            }
+            Rectangle().fill(Color.white).frame(width: 1, height: 20)
+            AgentCategoryCell(title: right.title, metric: right.metric)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -511,10 +513,10 @@ private struct AgentCategoryCell: View {
 }
 
 /// 分类计数的统一格式化：默认 "active / total"，缺失以 — 占位，
-/// CLI 未开启（present=false）显示 "closed"。
+/// 已确认未开启的来源显示 "closed"。
 enum CategoryFormatting {
     static func value(for metric: RuntimeTaskCategoryMetric) -> String {
-        if !metric.present { return "closed" }
+        if !metric.present, metric.quality == .complete { return "closed" }
         let active = metric.activeTasks.map(String.init) ?? "—"
         let total = metric.totalTasks.map(String.init) ?? "—"
         return "\(active) / \(total)"

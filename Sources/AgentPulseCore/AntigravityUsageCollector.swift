@@ -16,12 +16,12 @@ public struct AntigravityUsageScanResult: Sendable {
 public enum AntigravityUsageCollector {
     public static let source = "antigravity"
     private static let profiles = ["antigravity", "antigravity-cli", "antigravity-ide"]
-    private static let conversationDirectory = "conversations"
-    private static let maximumMetadataBytes = 16 * 1_024 * 1_024
-    private static let maximumStepMetadataBytes = 256 * 1_024
+    static let conversationDirectory = "conversations"
+    static let maximumMetadataBytes = 16 * 1_024 * 1_024
+    static let maximumStepMetadataBytes = 256 * 1_024
     private static let maximumGenerationsPerBatch = 100_000
 
-    private enum ReadError: Error {
+    enum ReadError: Error {
         case invalidFile, unreadyWAL, modifiedWhileReading, sqlite, invalidMetadata
     }
 
@@ -146,8 +146,24 @@ public enum AntigravityUsageCollector {
         _ file: URL, revision: Revision, beforeIndex: Int64?, refreshNewest: Bool,
         checkCancellation: () throws -> Void
     ) throws -> SnapshotBatch {
-        let batch = try readSnapshot(file, immutable: revision.wal == nil, beforeIndex: beforeIndex,
-                                     refreshNewest: refreshNewest, checkCancellation: checkCancellation)
+        try withSnapshot(file, revision: revision) { database in
+            try readSnapshot(database, sessionFilename: file.deletingPathExtension().lastPathComponent,
+                             beforeIndex: beforeIndex, refreshNewest: refreshNewest, checkCancellation: checkCancellation)
+        }
+    }
+
+    static func withSnapshot<T>(
+        _ file: URL, revision: Revision, read: (OpaquePointer) throws -> T
+    ) throws -> T {
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_URI
+        var database: OpaquePointer?
+        let uri = file.absoluteString + (revision.wal == nil ? "?immutable=1" : "?mode=ro")
+        let openStatus = sqlite3_open_v2(uri, &database, flags, nil)
+        defer { sqlite3_close(database) }
+        guard openStatus == SQLITE_OK, let database else { throw ReadError.sqlite }
+        guard sqlite3_exec(database, "PRAGMA trusted_schema=OFF; BEGIN;", nil, nil, nil) == SQLITE_OK
+        else { throw ReadError.sqlite }
+        let result = try read(database)
         let current = try Revision(file)
         if revision.wal == nil {
             // SQLite does not take a read lock in immutable mode. Discard the
@@ -158,26 +174,18 @@ public enum AntigravityUsageCollector {
         }
         // A normal SQLite WAL read is a coherent snapshot even when the
         // writer appends. Retaining the prior stamp causes a read next round.
-        return batch
+        return result
     }
 
     private static func readSnapshot(
-        _ file: URL, immutable: Bool, beforeIndex: Int64?, refreshNewest: Bool,
+        _ database: OpaquePointer, sessionFilename: String, beforeIndex: Int64?, refreshNewest: Bool,
         checkCancellation: () throws -> Void
     ) throws -> SnapshotBatch {
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_URI
-        var database: OpaquePointer?
-        let uri = file.absoluteString + (immutable ? "?immutable=1" : "?mode=ro")
-        let openStatus = sqlite3_open_v2(uri, &database, flags, nil)
-        defer { sqlite3_close(database) }
-        guard openStatus == SQLITE_OK, let database else { throw ReadError.sqlite }
-        guard sqlite3_exec(database, "PRAGMA trusted_schema=OFF; BEGIN;", nil, nil, nil) == SQLITE_OK
-        else { throw ReadError.sqlite }
         var steps: OpaquePointer?
         defer { sqlite3_finalize(steps) }
         guard sqlite3_prepare_v2(database, "SELECT metadata FROM steps WHERE idx=?;", -1, &steps, nil) == SQLITE_OK
         else { throw ReadError.sqlite }
-        let session = ContentDigest.sha256(source + "\u{1}" + file.deletingPathExtension().lastPathComponent)
+        let session = ContentDigest.sha256(source + "\u{1}" + sessionFilename)
         var events: [String: UsageEvent] = [:]
         var rejects = 0
         var before = beforeIndex
@@ -253,7 +261,7 @@ public enum AntigravityUsageCollector {
                           timestamp: timestamp, counts: generation.counts, sessionHash: session, sourceFileHash: "")
     }
 
-    private static func blob(_ statement: OpaquePointer?, column: Int32, maximumBytes: Int) throws -> Data {
+    static func blob(_ statement: OpaquePointer?, column: Int32, maximumBytes: Int) throws -> Data {
         let count = Int(sqlite3_column_bytes(statement, column))
         guard count <= maximumBytes, sqlite3_column_type(statement, column) == SQLITE_BLOB
         else { throw ReadError.invalidMetadata }
@@ -273,7 +281,7 @@ public enum AntigravityUsageCollector {
         return event.model < previous.model
     }
 
-    private struct Revision: Equatable {
+    struct Revision: Equatable {
         let database: Stamp
         let wal: Stamp?
         let sharedMemory: Stamp?
@@ -289,9 +297,15 @@ public enum AntigravityUsageCollector {
         var stateDigest: String {
             ContentDigest.sha256(database.signature + "|" + (wal?.signature ?? "none"))
         }
+
+        var modifiedAt: Date { max(database.modifiedAt, wal?.modifiedAt ?? .distantPast) }
+
+        func hasSameContent(as other: Revision) -> Bool {
+            database == other.database && wal == other.wal && sharedMemory?.identity == other.sharedMemory?.identity
+        }
     }
 
-    private struct Stamp: Equatable {
+    struct Stamp: Equatable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -302,6 +316,9 @@ public enum AntigravityUsageCollector {
 
         var identity: String { "\(device):\(inode)" }
         var identityDigest: String { ContentDigest.sha256(identity) }
+        var modifiedAt: Date {
+            Date(timeIntervalSince1970: Double(modifiedSeconds) + Double(modifiedNanoseconds) / 1_000_000_000)
+        }
         var signature: String {
             "\(identity):\(size):\(modifiedSeconds):\(modifiedNanoseconds):\(changedSeconds):\(changedNanoseconds)"
         }

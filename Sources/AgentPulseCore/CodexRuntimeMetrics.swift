@@ -27,6 +27,8 @@ public enum RuntimeTaskCategory: String, Codable, Sendable, Equatable, CaseItera
     case claudeCLI
     case claudeDesktop
     case antigravity
+    case antigravityDesktop
+    case antigravityCLI
 }
 
 /// 单类运行时 task 的当前计数。`present` 表示该类当前是否有已打开的 task，
@@ -63,6 +65,8 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
     public let claudeCLI: RuntimeTaskCategoryMetric
     public let claudeDesktop: RuntimeTaskCategoryMetric
     public let antigravity: RuntimeTaskCategoryMetric
+    public let antigravityDesktop: RuntimeTaskCategoryMetric
+    public let antigravityCLI: RuntimeTaskCategoryMetric
 
     public var desktopActiveIsPartial: Bool { codexDesktop.quality != .complete }
 
@@ -75,13 +79,17 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
         codexCLI: RuntimeTaskCategoryMetric,
         claudeCLI: RuntimeTaskCategoryMetric,
         claudeDesktop: RuntimeTaskCategoryMetric,
-        antigravity: RuntimeTaskCategoryMetric = .unavailable
+        antigravity: RuntimeTaskCategoryMetric = .unavailable,
+        antigravityDesktop: RuntimeTaskCategoryMetric = .unavailable,
+        antigravityCLI: RuntimeTaskCategoryMetric = .unavailable
     ) {
         self.codexDesktop = codexDesktop
         self.codexCLI = codexCLI
         self.claudeCLI = claudeCLI
         self.claudeDesktop = claudeDesktop
         self.antigravity = antigravity
+        self.antigravityDesktop = antigravityDesktop
+        self.antigravityCLI = antigravityCLI
     }
 
     public init(from decoder: any Decoder) throws {
@@ -91,7 +99,9 @@ public struct RuntimeTaskBreakdown: Codable, Sendable, Equatable {
             codexCLI: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .codexCLI),
             claudeCLI: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .claudeCLI),
             claudeDesktop: try values.decode(RuntimeTaskCategoryMetric.self, forKey: .claudeDesktop),
-            antigravity: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravity) ?? .unavailable
+            antigravity: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravity) ?? .unavailable,
+            antigravityDesktop: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravityDesktop) ?? .unavailable,
+            antigravityCLI: try values.decodeIfPresent(RuntimeTaskCategoryMetric.self, forKey: .antigravityCLI) ?? .unavailable
         )
     }
 
@@ -174,6 +184,7 @@ public struct CodexRuntimeMetricsConfiguration: Sendable, Equatable {
     public let claudeSessionsDirectory: URL
     public let claudeProjectsDirectory: URL
     public let antigravitySummaryDatabases: [URL]
+    public let antigravityUsageRoots: [URL]
     public let databaseURL: URL
 
     public init(
@@ -186,7 +197,8 @@ public struct CodexRuntimeMetricsConfiguration: Sendable, Equatable {
         claudeProjectsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects", isDirectory: true)
             .resolvingSymlinksInPath(),
-        antigravitySummaryDatabases: [URL] = []
+        antigravitySummaryDatabases: [URL] = [],
+        antigravityUsageRoots: [URL] = []
     ) {
         self.sessionsDirectories = sessionsDirectories
         self.automationRoots = automationRoots
@@ -194,6 +206,7 @@ public struct CodexRuntimeMetricsConfiguration: Sendable, Equatable {
         self.claudeSessionsDirectory = claudeSessionsDirectory.resolvingSymlinksInPath().standardizedFileURL
         self.claudeProjectsDirectory = claudeProjectsDirectory.resolvingSymlinksInPath().standardizedFileURL
         self.antigravitySummaryDatabases = antigravitySummaryDatabases
+        self.antigravityUsageRoots = antigravityUsageRoots
     }
 
     public static func live(fileManager: FileManager = .default) throws -> CodexRuntimeMetricsConfiguration {
@@ -211,7 +224,8 @@ public struct CodexRuntimeMetricsConfiguration: Sendable, Equatable {
             claudeProjectsDirectory: fileManager.homeDirectoryForCurrentUser
                 .appendingPathComponent(".claude/projects", isDirectory: true)
                 .resolvingSymlinksInPath(),
-            antigravitySummaryDatabases: defaultAntigravitySummaryDatabases(home: fileManager.homeDirectoryForCurrentUser)
+            antigravitySummaryDatabases: defaultAntigravitySummaryDatabases(home: fileManager.homeDirectoryForCurrentUser),
+            antigravityUsageRoots: AntigravityUsageCollector.defaultRoots(home: fileManager.homeDirectoryForCurrentUser)
         )
     }
 
@@ -516,6 +530,7 @@ public actor CodexRuntimeMetricsCollector {
     private var cachedTokenEnumerationFailed = false
     private var claudeDesktopFiles: [URL] = []
     private var antigravityTasks = AntigravityTaskScanner()
+    private var antigravityTPS = AntigravityTPSReader()
     private var claudeDesktopFileCache: [String: ClaudeDesktopFileCacheEntry] = [:]
     private var claudeDesktopBytesRead = 0
     private var runtimeJSONRecordsDecoded = 0
@@ -624,7 +639,7 @@ public actor CodexRuntimeMetricsCollector {
         let codexCLIMetric: RuntimeTaskCategoryMetric
         let claudeCLIMetric: RuntimeTaskCategoryMetric
         let claudeDesktopMetric: RuntimeTaskCategoryMetric
-        let antigravityMetric: RuntimeTaskCategoryMetric
+        let antigravity: AntigravityTaskScanner.Result
         let processScanFailed: Bool
         let desktopTotal = accumulator.desktopTasks.count
         let desktopActive = activeSessionCount(in: accumulator.desktopTasks, now: sampledAt)
@@ -679,7 +694,7 @@ public actor CodexRuntimeMetricsCollector {
                 desktopRunning: claudeDesktopRunning,
                 now: sampledAt
             )
-            antigravityMetric = antigravityTasks.scan(
+            antigravity = antigravityTasks.scan(
                 databases: configuration.antigravitySummaryDatabases,
                 processes: processes,
                 now: sampledAt
@@ -689,15 +704,18 @@ public actor CodexRuntimeMetricsCollector {
             codexCLIMetric = .unavailable
             claudeCLIMetric = .unavailable
             claudeDesktopMetric = .unavailable
-            antigravityMetric = .unavailable
+            antigravity = .unavailable
             processScanFailed = true
         }
+        let antigravityMetric = antigravity.aggregate
         let breakdown = RuntimeTaskBreakdown(
             codexDesktop: desktopMetric,
             codexCLI: codexCLIMetric,
             claudeCLI: claudeCLIMetric,
             claudeDesktop: claudeDesktopMetric,
-            antigravity: antigravityMetric
+            antigravity: antigravityMetric,
+            antigravityDesktop: antigravity.desktop,
+            antigravityCLI: antigravity.cli
         )
         let totalTasks = sumAvailable([
             desktopMetric.totalTasks,
@@ -719,12 +737,15 @@ public actor CodexRuntimeMetricsCollector {
             claudeCLIMetric.activeTasks,
         ])
 
-        let sourceAvailable = tokenDirectoryReadable && !tokenEnumerationFailed
-        let windows = tokenWindowTotals(accumulator.tokenEvents, at: sampledAt)
+        let nativeTPS = antigravityTPS.scan(roots: configuration.antigravityUsageRoots, now: sampledAt)
+        let sourceAvailable = (tokenDirectoryReadable && !tokenEnumerationFailed) || nativeTPS.sourceAvailable
+        let windows = tokenWindowTotals(accumulator.tokenEvents, nativeSamples: nativeTPS.samples, at: sampledAt)
+        let latestSignalAt = nativeTPS.latestSignalAt.map { laterSignal(accumulator.latestOutputSignal, $0) }
+            ?? accumulator.latestOutputSignal
         let liveRate = makeLiveRateSample(
             at: sampledAt,
             sourceAvailable: sourceAvailable,
-            latestSignalAt: accumulator.latestOutputSignal,
+            latestSignalAt: latestSignalAt,
             tokensInWindow: windows.tokens,
             modelTokensInWindow: windows.models,
             tokensInShortWindow: windows.shortTokens,
@@ -2108,7 +2129,9 @@ public actor CodexRuntimeMetricsCollector {
             && sample.timestamp <= referenceDate.addingTimeInterval(Self.futureTimestampTolerance)
     }
 
-    private func tokenWindowTotals(_ events: [TrackedTokenEvent], at now: Date) -> TokenWindowTotals {
+    private func tokenWindowTotals(
+        _ events: [TrackedTokenEvent], nativeSamples: [TPSSample], at now: Date
+    ) -> TokenWindowTotals {
         var totals = TokenWindowTotals()
         let topLevelIdentities = Set(events.compactMap { event in
             event.isSubagent ? nil : event.messageIdentity
@@ -2119,13 +2142,8 @@ public actor CodexRuntimeMetricsCollector {
         }, by: { $0.0 }).reduce(into: [String: String]()) { result, entry in
             result[entry.key] = entry.value.map { $0.1 }.min()
         }
-        for event in events {
-            let sample = event.sample
-            guard sample.isValid, eventCanOverlapWindow(sample, referenceDate: now) else { continue }
-            if let identity = event.messageIdentity, event.isSubagent {
-                guard !topLevelIdentities.contains(identity),
-                      subagentOwners[identity] == event.sessionKey else { continue }
-            }
+        func add(_ sample: TPSSample) {
+            guard sample.isValid, eventCanOverlapWindow(sample, referenceDate: now) else { return }
             let model = sample.model ?? "unknown"
             let tokens = TPSWindow.includedTokens(for: sample, referenceDate: now)
             let short = TPSWindow.includedTokens(for: sample, referenceDate: now,
@@ -2138,6 +2156,14 @@ public actor CodexRuntimeMetricsCollector {
             if short > 0 { totals.shortModels[model, default: 0] += short }
             if second > 0 { totals.secondModels[model, default: 0] += second }
         }
+        for event in events {
+            if let identity = event.messageIdentity, event.isSubagent {
+                guard !topLevelIdentities.contains(identity),
+                      subagentOwners[identity] == event.sessionKey else { continue }
+            }
+            add(event.sample)
+        }
+        for sample in nativeSamples { add(sample) }
         return totals
     }
 

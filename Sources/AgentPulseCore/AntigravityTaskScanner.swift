@@ -5,6 +5,16 @@ import SQLite3
 /// Reads only summary metadata. Conversation IDs are used in memory to fold
 /// mirrors and never enter the published or persisted runtime snapshot.
 struct AntigravityTaskScanner {
+    struct Result {
+        let aggregate: RuntimeTaskCategoryMetric
+        let desktop: RuntimeTaskCategoryMetric
+        let cli: RuntimeTaskCategoryMetric
+
+        static let unavailable = Result(aggregate: .unavailable, desktop: .unavailable, cli: .unavailable)
+    }
+
+    private enum Group { case desktop, cli }
+
     private struct Stamp: Equatable {
         let device: dev_t
         let inode: ino_t
@@ -43,6 +53,8 @@ struct AntigravityTaskScanner {
             self.init(rawValue: databaseURL.deletingLastPathComponent().lastPathComponent)
         }
 
+        var group: Group { self == .cli ? .cli : .desktop }
+
         func ownsProcess(executablePath: String) -> Bool {
             switch self {
             case .desktop: executablePath.hasSuffix(".app/Contents/MacOS/Antigravity")
@@ -73,6 +85,21 @@ struct AntigravityTaskScanner {
         let rows: [Conversation]
     }
 
+    private struct Counts {
+        var total = 0
+        var active = 0
+        var readable = false
+        var partial = false
+
+        func metric(running: Bool) -> RuntimeTaskCategoryMetric {
+            if partial, !readable, total == 0 {
+                return RuntimeTaskCategoryMetric(totalTasks: nil, activeTasks: nil, present: true, quality: .unavailable)
+            }
+            return RuntimeTaskCategoryMetric(totalTasks: total, activeTasks: active, present: running || total > 0,
+                                             quality: partial ? .partial : .complete)
+        }
+    }
+
     private enum ReadFailure: Error { case metadata, incompleteWAL, replaced, sqlite }
 
     private static let cliSource = "CORTEX_TRAJECTORY_SOURCE_CLI"
@@ -87,53 +114,60 @@ struct AntigravityTaskScanner {
         }
     }
 
-    mutating func scan(databases: [URL], processes: [RunningProcess], now: Date) -> RuntimeTaskCategoryMetric {
+    mutating func scan(databases: [URL], processes: [RunningProcess], now: Date) -> Result {
         let runningProfiles = Set(Profile.allCases.filter { profile in
             processes.contains { profile.ownsProcess(executablePath: $0.executablePath) }
         })
         guard !databases.isEmpty, !runningProfiles.isEmpty else {
-            return RuntimeTaskCategoryMetric(totalTasks: 0, activeTasks: 0, present: false, quality: .complete)
+            let closed = Counts().metric(running: false)
+            return Result(aggregate: closed, desktop: closed, cli: closed)
         }
 
+        let runningGroups = Set(runningProfiles.map(\.group))
         var unique: [String: Conversation] = [:]
-        var readable = false
-        var partial = false
+        var counts: [Group: Counts] = [:]
         for url in databases {
+            let profile = Profile(databaseURL: url) ?? .desktop
             do {
                 guard let rows = try readRows(at: url) else {
-                    if let profile = Profile(databaseURL: url), runningProfiles.contains(profile) {
-                        partial = true
+                    if runningProfiles.contains(profile) {
+                        counts[profile.group, default: Counts()].partial = true
                     }
                     continue
                 }
-                readable = true
+                counts[profile.group, default: Counts()].readable = true
                 for row in rows {
                     if let existing = unique[row.id], !row.supersedes(existing) { continue }
                     unique[row.id] = row
                 }
             } catch {
                 cache.removeValue(forKey: url)
-                partial = true
+                counts[profile.group, default: Counts()].partial = true
             }
         }
-        guard readable else {
-            return RuntimeTaskCategoryMetric(totalTasks: nil, activeTasks: nil, present: true, quality: .unavailable)
-        }
 
-        var active = 0
-        for row in unique.values where row.busy && runningProfiles.contains(row.profile) {
+        for row in unique.values {
+            let group = row.profile.group
+            counts[group, default: Counts()].total += 1
+            guard row.busy, runningProfiles.contains(row.profile) else { continue }
             guard let date = row.lastActivity else {
-                partial = true
+                counts[group, default: Counts()].partial = true
                 continue
             }
             let age = now.timeIntervalSince(date)
             if age >= -CodexRuntimeMetricsConfiguration.futureTimestampToleranceSeconds
                 && age <= CodexRuntimeMetricsConfiguration.activeTaskTimeoutSeconds {
-                active += 1
+                counts[group, default: Counts()].active += 1
             }
         }
-        return RuntimeTaskCategoryMetric(totalTasks: unique.count, activeTasks: active, present: true,
-                                         quality: partial ? .partial : .complete)
+        let desktop = counts[.desktop, default: Counts()]
+        let cli = counts[.cli, default: Counts()]
+        let aggregate = Counts(total: desktop.total + cli.total, active: desktop.active + cli.active,
+                               readable: desktop.readable || cli.readable,
+                               partial: desktop.partial || cli.partial || !(desktop.readable || cli.readable))
+        return Result(aggregate: aggregate.metric(running: true),
+                      desktop: desktop.metric(running: runningGroups.contains(.desktop)),
+                      cli: cli.metric(running: runningGroups.contains(.cli)))
     }
 
     private mutating func readRows(at url: URL) throws -> [Conversation]? {

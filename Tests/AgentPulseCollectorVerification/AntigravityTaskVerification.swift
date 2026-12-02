@@ -88,6 +88,12 @@ enum AntigravityTaskVerification {
         try require(metric.totalTasks == 6 && metric.activeTasks == 2,
                     "top-level task count mismatch: \(metric)")
         try require(first.taskBreakdown.antigravity.quality == .complete, "closed WAL profile should remain readable")
+        try require(first.taskBreakdown.antigravityDesktop.totalTasks == 4
+                    && first.taskBreakdown.antigravityDesktop.activeTasks == 1,
+                    "Desktop counts must include IDE history and only the activity of running Desktop profiles")
+        try require(first.taskBreakdown.antigravityCLI.totalTasks == 2
+                    && first.taskBreakdown.antigravityCLI.activeTasks == 1,
+                    "CLI counts must include distinct CLI sessions and fold their Desktop and IDE mirrors")
         try require(!FileManager.default.fileExists(atPath: stores[2].path + "-shm"),
                     "read-only scan created a sidecar for the closed profile")
         try require(first.totalTasks == 6 && first.activeTasks == 2, "combined task counters omit Antigravity")
@@ -97,6 +103,9 @@ enum AntigravityTaskVerification {
         let ideOnly = try await collector.scan(at: now.addingTimeInterval(1))
         try require(ideOnly.taskBreakdown.antigravity.totalTasks == 6 && ideOnly.taskBreakdown.antigravity.activeTasks == 1,
                     "a running IDE must count its own task without reviving busy Desktop or mirrored CLI tasks")
+        try require(ideOnly.taskBreakdown.antigravityDesktop.activeTasks == 1
+                    && ideOnly.taskBreakdown.antigravityCLI.activeTasks == 0,
+                    "IDE activity belongs only to the Desktop count")
 
         try exec(desktop, "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' WHERE conversation_id='desktop'")
         scanner.replace(with: [desktopProcess, cliProcess, ideProcess])
@@ -115,6 +124,9 @@ enum AntigravityTaskVerification {
         let partial = try await collector.scan(at: now.addingTimeInterval(5))
         try require(partial.taskBreakdown.antigravity.totalTasks == 5 && partial.taskBreakdown.antigravity.quality == .partial,
                     "an unreadable Antigravity store must preserve the other stores and degrade quality")
+        try require(partial.taskBreakdown.antigravityDesktop.quality == .partial
+                    && partial.taskBreakdown.antigravityCLI.quality == .complete,
+                    "an unreadable IDE store must degrade the Desktop count")
         try require(partial.activeCountsArePartial && !partial.taskBreakdown.desktopActiveIsPartial
                     && !partial.taskBreakdown.terminalActiveIsPartial,
                     "Antigravity quality must affect combined counts alone")
@@ -126,11 +138,17 @@ enum AntigravityTaskVerification {
         try require(missingCLI.taskBreakdown.antigravity.totalTasks == 4
                     && missingCLI.taskBreakdown.antigravity.quality == .partial,
                     "a missing running CLI profile must preserve readable counts and degrade quality")
+        try require(missingCLI.taskBreakdown.antigravityCLI.totalTasks == 1
+                    && missingCLI.taskBreakdown.antigravityCLI.quality == .partial
+                    && missingCLI.taskBreakdown.antigravityDesktop.quality == .complete,
+                    "a CLI mirror remains a CLI lower bound when its native store is missing")
 
         scanner.replace(with: [])
         let closed = try await collector.scan(at: now.addingTimeInterval(7))
         try require(!closed.taskBreakdown.antigravity.present && closed.taskBreakdown.antigravity.totalTasks == 0,
                     "closed Antigravity still contributes historical tasks")
+        try require(!closed.taskBreakdown.antigravityCLI.present && !closed.taskBreakdown.antigravityDesktop.present,
+                    "both counts must close when all Antigravity processes exit")
     }
 
     private static func verifyLegacySnapshot(_ breakdown: RuntimeTaskBreakdown) throws {
@@ -138,6 +156,16 @@ enum AntigravityTaskVerification {
         guard var fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
             throw Failure.assertion("invalid encoded runtime counters")
         }
+        try require(try JSONDecoder().decode(RuntimeTaskBreakdown.self, from: encoded) == breakdown,
+                    "cached snapshot must retain both Antigravity counts")
+        fields.removeValue(forKey: "antigravityDesktop")
+        fields.removeValue(forKey: "antigravityCLI")
+        let aggregateOnly = try JSONSerialization.data(withJSONObject: fields)
+        let restoredAggregate = try JSONDecoder().decode(RuntimeTaskBreakdown.self, from: aggregateOnly)
+        try require(restoredAggregate.antigravity == breakdown.antigravity
+                    && restoredAggregate.antigravityDesktop == .unavailable
+                    && restoredAggregate.antigravityCLI == .unavailable,
+                    "old Antigravity aggregate must survive without inventing a Desktop or CLI split")
         fields.removeValue(forKey: "antigravity")
         let legacy = try JSONSerialization.data(withJSONObject: fields)
         let restored = try JSONDecoder().decode(RuntimeTaskBreakdown.self, from: legacy)
