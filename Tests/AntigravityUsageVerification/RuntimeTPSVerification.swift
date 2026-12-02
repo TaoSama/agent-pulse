@@ -129,6 +129,19 @@ extension AntigravityUsageVerification {
         let unchanged = try await collector.scan(at: now.addingTimeInterval(19)).liveRate
         try requireTPS(unchanged.modelTokensInWindow == caughtUp.modelTokensInWindow,
                        "a completed burst must not be added again on an unchanged database")
+
+        let additionalCount: UInt64 = 1_800
+        for index in (last + 1)...(last + additionalCount) {
+            try insertGeneration(database, index: index, response: "burst-\(index)", input: 100,
+                                 model: model, createdAt: base + 19, responseOutput: 1,
+                                 generationInterval: (base + 20)...(base + 21))
+        }
+        var denseWindow = unchanged
+        for second in 21...30 {
+            denseWindow = try await collector.scan(at: now.addingTimeInterval(Double(second))).liveRate
+        }
+        try requireTPS(denseWindow.tokensInWindow == 40 + Double(burstCount + additionalCount),
+                       "identity cache limits must not evict responses from the live window")
     }
 
     private static func runtimeCollector(in root: URL, profiles: [URL]) throws -> CodexRuntimeMetricsCollector {

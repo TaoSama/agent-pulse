@@ -63,7 +63,7 @@ struct AntigravityTPSReader {
     private static let rowRewriteOverlap: Int64 = 16
     private static let signalHistorySeconds = CodexRuntimeMetricsConfiguration.staleAfterSeconds
     private static let responseIdentityRetention: TimeInterval = 15 * 60
-    private static let maximumCachedResponsesPerDatabase = 2_048
+    private static let maximumNonWindowResponsesPerDatabase = 2_048
     private static let maximumPendingRangesPerDatabase = 16
     private static let modifiedTimeGrace: TimeInterval = 60
     private static let discoveryInterval: TimeInterval = 5
@@ -78,6 +78,7 @@ struct AntigravityTPSReader {
         let latestObservation = now.addingTimeInterval(Self.responseIdentityRetention)
         let oldestModification = now.addingTimeInterval(-Self.signalHistorySeconds - Self.modifiedTimeGrace)
         let farthestFuture = now.addingTimeInterval(CodexRuntimeMetricsConfiguration.futureTimestampToleranceSeconds)
+        let windowStart = now.addingTimeInterval(-TPSWindow.windowSeconds)
         let candidates = candidates(roots: roots, now: now, oldestModification: oldestModification)
         let changes = candidates.filter { candidate in
             guard let prior = cached[candidate.url] else { return true }
@@ -103,12 +104,21 @@ struct AntigravityTPSReader {
         for url in Array(cached.keys) {
             guard var cache = cached[url] else { continue }
             Self.retainRecentObservations(&cache.observations, since: oldestObservation)
+            if cache.observations.count > Self.maximumNonWindowResponsesPerDatabase {
+                let outsideWindow = cache.observations.keys.filter { index in
+                    cache.observations[index].map {
+                        $0.sample.timestamp < windowStart || $0.sample.timestamp > farthestFuture
+                    } ?? false
+                }
+                for index in outsideWindow.sorted(by: >).dropFirst(Self.maximumNonWindowResponsesPerDatabase) {
+                    cache.observations.removeValue(forKey: index)
+                }
+            }
             for row in cache.observations.values {
                 Self.updateUnique(&unique, with: row, farthestFuture: farthestFuture)
             }
             cached[url] = cache
         }
-        let windowStart = now.addingTimeInterval(-TPSWindow.windowSeconds)
         let latestSignal = unique.values.map { $0.sample.timestamp }.max()
         let samples = unique.values.map(\.sample).filter { $0.timestamp >= windowStart }
         return Result(samples: samples, latestSignalAt: latestSignal, sourceAvailable: !cached.isEmpty)
@@ -237,10 +247,6 @@ struct AntigravityTPSReader {
         }
         cache.revision = candidate.revision
         Self.retainRecentObservations(&cache.observations, since: observationDates.lowerBound)
-        if cache.observations.count > Self.maximumCachedResponsesPerDatabase {
-            let keep = Set(cache.observations.keys.sorted(by: >).prefix(Self.maximumCachedResponsesPerDatabase))
-            cache.observations = cache.observations.filter { keep.contains($0.key) }
-        }
         cached[candidate.url] = cache
     }
 
