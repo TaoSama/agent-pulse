@@ -39,17 +39,22 @@ struct AntigravityTPSReader {
     }
 
     private struct Cache {
-        let revision: AntigravityUsageCollector.Revision
-        let highestIndex: Int64?
-        var observations: [Int64: Observation]
-        let latestObservation: Observation?
+        var revision: AntigravityUsageCollector.Revision
+        var highestIndex: Int64?
+        var observations: [Int64: Observation] = [:]
+        var pending: [ClosedRange<Int64>] = []
+
+        mutating func apply(_ page: Page) {
+            observations = observations.filter { !page.covered.contains($0.key) }
+            observations.merge(page.observations) { _, newer in newer }
+        }
     }
 
-    private struct Tail {
+    private struct Page {
+        var covered: ClosedRange<Int64>
         var observations: [Int64: Observation] = [:]
         var highestIndex: Int64?
-        var lowestIndex: Int64?
-        var latestObservation: Observation?
+        var remaining: ClosedRange<Int64>?
     }
 
     private typealias Native = AntigravityUsageCollector
@@ -59,6 +64,7 @@ struct AntigravityTPSReader {
     private static let signalHistorySeconds = CodexRuntimeMetricsConfiguration.staleAfterSeconds
     private static let responseIdentityRetention: TimeInterval = 15 * 60
     private static let maximumCachedResponsesPerDatabase = 2_048
+    private static let maximumPendingRangesPerDatabase = 16
     private static let modifiedTimeGrace: TimeInterval = 60
     private static let discoveryInterval: TimeInterval = 5
     private var previousRoots: [URL] = []
@@ -69,12 +75,13 @@ struct AntigravityTPSReader {
 
     mutating func scan(roots: [URL], now: Date) -> Result {
         let oldestObservation = now.addingTimeInterval(-Self.responseIdentityRetention)
+        let latestObservation = now.addingTimeInterval(Self.responseIdentityRetention)
         let oldestModification = now.addingTimeInterval(-Self.signalHistorySeconds - Self.modifiedTimeGrace)
         let farthestFuture = now.addingTimeInterval(CodexRuntimeMetricsConfiguration.futureTimestampToleranceSeconds)
         let candidates = candidates(roots: roots, now: now, oldestModification: oldestModification)
         let changes = candidates.filter { candidate in
             guard let prior = cached[candidate.url] else { return true }
-            return !candidate.revision.hasSameContent(as: prior.revision)
+            return !prior.pending.isEmpty || !candidate.revision.hasSameContent(as: prior.revision)
         }.sorted { left, right in
             let leftAttempt = lastAttempt[left.url] ?? .distantPast
             let rightAttempt = lastAttempt[right.url] ?? .distantPast
@@ -84,7 +91,7 @@ struct AntigravityTPSReader {
         for candidate in changes.prefix(Self.maximumDatabasesPerPoll) {
             lastAttempt[candidate.url] = now
             do {
-                try refresh(candidate, oldestObservation: oldestObservation, farthestFuture: farthestFuture)
+                try refresh(candidate, observationDates: oldestObservation...latestObservation)
             } catch {
                 // The old coherent snapshot stays usable for the current
                 // window. A failed revision is eligible again next poll.
@@ -95,10 +102,7 @@ struct AntigravityTPSReader {
         var unique: [String: Observation] = [:]
         for url in Array(cached.keys) {
             guard var cache = cached[url] else { continue }
-            if let observation = cache.latestObservation {
-                Self.updateUnique(&unique, with: observation, farthestFuture: farthestFuture)
-            }
-            cache.observations = cache.observations.filter { $0.value.sample.timestamp >= oldestObservation }
+            Self.retainRecentObservations(&cache.observations, since: oldestObservation)
             for row in cache.observations.values {
                 Self.updateUnique(&unique, with: row, farthestFuture: farthestFuture)
             }
@@ -155,6 +159,11 @@ struct AntigravityTPSReader {
             if revision.modifiedAt >= oldestModification {
                 candidates.append(candidate)
                 recentFiles.append(file)
+            } else if var cache = cached[file.url], !cache.pending.isEmpty {
+                // Any unobserved rows from this revision are already too old
+                // for live attribution. Stop paging until the store changes.
+                cache.pending.removeAll()
+                cached[file.url] = cache
             }
             if discover, newestBySource[file.source].map({ Self.newer(candidate, than: $0) }) ?? true {
                 newestBySource[file.source] = candidate
@@ -184,74 +193,125 @@ struct AntigravityTPSReader {
         return left.url.path < right.url.path
     }
 
-    private mutating func refresh(_ candidate: Candidate, oldestObservation: Date, farthestFuture: Date) throws {
-        var prior = cached[candidate.url].flatMap {
+    private mutating func refresh(_ candidate: Candidate, observationDates: ClosedRange<Date>) throws {
+        let prior = cached[candidate.url].flatMap {
             $0.revision.database.identity == candidate.revision.database.identity ? $0 : nil
         }
-        let tail = try Native.withSnapshot(candidate.url, revision: candidate.revision) { database in
-            if let high = prior?.highestIndex, high >= Self.rowRewriteOverlap {
-                let rows = try Self.readTail(database, startingAt: high - Self.rowRewriteOverlap, source: candidate.file.source,
-                                             oldestObservation: oldestObservation, farthestFuture: farthestFuture)
-                if let latest = rows.highestIndex, latest >= high { return rows }
-                // The same inode can be truncated or rewritten in place.
-                prior = nil
+        let requiresHead = prior.map { !candidate.revision.hasSameContent(as: $0.revision) } ?? true
+        var cache = prior ?? Cache(revision: candidate.revision)
+        try Native.withSnapshot(candidate.url, revision: candidate.revision) { database in
+            func read(_ indices: ClosedRange<Int64>) throws -> Page {
+                try Self.readPage(database, indices: indices, source: candidate.file.source,
+                                  observationDates: observationDates)
             }
-            return try Self.readTail(database, startingAt: 0, source: candidate.file.source,
-                                     oldestObservation: oldestObservation, farthestFuture: farthestFuture)
+            if requiresHead,
+               let high = cache.highestIndex,
+               let latest = cache.observations.max(by: { $0.value.sample.timestamp < $1.value.sample.timestamp }),
+               latest.key < max(0, high - Self.rowRewriteOverlap) {
+                // Verify the remembered signal when a rewrite may remove it
+                // outside the ordinary overlap.
+                cache.apply(try read(latest.key...latest.key))
+            }
+            if let range = cache.pending.first {
+                let backfill = try read(range)
+                cache.apply(backfill)
+                cache.pending.removeFirst()
+                if let remaining = backfill.remaining { cache.pending.insert(remaining, at: 0) }
+            }
+            if requiresHead {
+                let high = cache.highestIndex
+                let lower = high.map { max(0, $0 - Self.rowRewriteOverlap) } ?? 0
+                var head = try read(lower...Int64.max)
+                if let high, (head.highestIndex ?? -1) < high {
+                    // An in-place truncation invalidates the retained rows
+                    // and queued index ranges.
+                    cache = Cache(revision: candidate.revision)
+                    if lower > 0 { head = try read(0...Int64.max) }
+                }
+                cache.apply(head)
+                cache.highestIndex = head.highestIndex
+                if let remaining = head.remaining {
+                    Self.schedule(remaining, cache: &cache)
+                }
+            }
         }
-        let retained = prior?.observations.filter { index, _ in
-            tail.lowestIndex.map { index < $0 } ?? false
-        } ?? [:]
-        var observations = retained.merging(tail.observations) { _, new in new }
-        if observations.count > Self.maximumCachedResponsesPerDatabase {
-            let keep = Set(observations.keys.sorted(by: >).prefix(Self.maximumCachedResponsesPerDatabase))
-            observations = observations.filter { keep.contains($0.key) }
+        cache.revision = candidate.revision
+        Self.retainRecentObservations(&cache.observations, since: observationDates.lowerBound)
+        if cache.observations.count > Self.maximumCachedResponsesPerDatabase {
+            let keep = Set(cache.observations.keys.sorted(by: >).prefix(Self.maximumCachedResponsesPerDatabase))
+            cache.observations = cache.observations.filter { keep.contains($0.key) }
         }
-        let latest = tail.latestObservation ?? prior?.latestObservation
-        cached[candidate.url] = Cache(revision: candidate.revision, highestIndex: tail.highestIndex,
-                                      observations: observations, latestObservation: latest)
+        cached[candidate.url] = cache
     }
 
-    private static func readTail(
-        _ database: OpaquePointer, startingAt lowerIndex: Int64, source: PulseSource,
-        oldestObservation: Date, farthestFuture: Date
-    ) throws -> Tail {
+    private static func schedule(_ range: ClosedRange<Int64>, cache: inout Cache) {
+        if cache.pending.count >= maximumPendingRangesPerDatabase, let newest = cache.pending.popLast() {
+            cache.pending.append(min(newest.lowerBound, range.lowerBound)...max(newest.upperBound, range.upperBound))
+        } else {
+            cache.pending.append(range)
+        }
+    }
+
+    private static func retainRecentObservations(_ observations: inout [Int64: Observation], since oldest: Date) {
+        let fallback = observations.lazy.filter { $0.value.sample.timestamp < oldest }
+            .max { $0.value.sample.timestamp < $1.value.sample.timestamp }
+        observations = observations.filter { $0.value.sample.timestamp >= oldest }
+        if let fallback { observations[fallback.key] = fallback.value }
+    }
+
+    private static func readPage(
+        _ database: OpaquePointer, indices: ClosedRange<Int64>, source: PulseSource,
+        observationDates: ClosedRange<Date>
+    ) throws -> Page {
         var generations: OpaquePointer?
         var steps: OpaquePointer?
         defer {
             sqlite3_finalize(generations)
             sqlite3_finalize(steps)
         }
-        let generationSQL = "SELECT idx,data FROM gen_metadata WHERE idx >= ?1 ORDER BY idx DESC LIMIT ?2;"
+        let generationSQL = "SELECT idx,data FROM gen_metadata WHERE idx BETWEEN ?1 AND ?2 ORDER BY idx DESC LIMIT ?3;"
         guard sqlite3_prepare_v2(database, generationSQL, -1, &generations, nil) == SQLITE_OK,
-              sqlite3_bind_int64(generations, 1, lowerIndex) == SQLITE_OK,
-              sqlite3_bind_int64(generations, 2, Int64(maximumRowsPerRead)) == SQLITE_OK,
+              sqlite3_bind_int64(generations, 1, indices.lowerBound) == SQLITE_OK,
+              sqlite3_bind_int64(generations, 2, indices.upperBound) == SQLITE_OK,
+              sqlite3_bind_int64(generations, 3, Int64(maximumRowsPerRead + 1)) == SQLITE_OK,
               sqlite3_prepare_v2(database, "SELECT metadata FROM steps WHERE idx=?;", -1, &steps, nil) == SQLITE_OK
         else { throw Native.ReadError.sqlite }
 
-        var result = Tail()
+        var result = Page(covered: indices)
+        var rows = 0
+        var lastReadIndex = indices.upperBound
+        var stale: (index: Int64, observation: Observation)?
         while true {
             let step = sqlite3_step(generations)
-            if step == SQLITE_DONE { return result }
+            if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW, sqlite3_column_type(generations, 0) == SQLITE_INTEGER
             else { throw Native.ReadError.sqlite }
             let index = sqlite3_column_int64(generations, 0)
+            if rows == maximumRowsPerRead {
+                result.covered = lastReadIndex...indices.upperBound
+                result.remaining = indices.lowerBound...(lastReadIndex - 1)
+                break
+            }
+            rows += 1
+            lastReadIndex = index
             result.highestIndex = result.highestIndex ?? index
-            result.lowestIndex = index
             guard sqlite3_column_type(generations, 1) != SQLITE_NULL else { continue }
             do {
                 guard let row = try readObservation(generations, steps: steps, source: source),
-                      row.sample.timestamp <= farthestFuture else { continue }
-                if result.latestObservation.map({ row.sample.timestamp > $0.sample.timestamp }) ?? true {
-                    result.latestObservation = row
+                      row.sample.timestamp <= observationDates.upperBound else { continue }
+                if row.sample.timestamp >= observationDates.lowerBound {
+                    result.observations[index] = row
+                } else if stale.map({ row.sample.timestamp > $0.observation.sample.timestamp }) ?? true {
+                    stale = (index, row)
                 }
-                if row.sample.timestamp >= oldestObservation { result.observations[index] = row }
             } catch is AntigravityUsageMetadata.DecodeError {
                 continue
             } catch Native.ReadError.invalidMetadata {
                 continue
             }
         }
+        if let stale { result.observations[stale.index] = stale.observation }
+        return result
     }
 
     private static func readObservation(

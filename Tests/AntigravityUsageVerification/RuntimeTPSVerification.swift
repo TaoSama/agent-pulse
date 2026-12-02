@@ -30,15 +30,7 @@ extension AntigravityUsageVerification {
                                  generationInterval: (base - 5)...(base - 1))
         }
 
-        let configuration = CodexRuntimeMetricsConfiguration(
-            sessionsDirectories: [], automationRoots: [], databaseURL: root.appendingPathComponent("pulse.sqlite"),
-            claudeSessionsDirectory: root.appendingPathComponent("claude-sessions", isDirectory: true),
-            claudeProjectsDirectory: root.appendingPathComponent("claude", isDirectory: true),
-            antigravityUsageRoots: [cliRoot, desktopRoot]
-        )
-        let collector = try CodexRuntimeMetricsCollector(
-            configuration: configuration, processScanner: NoRuntimeProcesses(), fileChangeMonitor: NoRuntimeFileChanges()
-        )
+        let collector = try runtimeCollector(in: root, profiles: [cliRoot, desktopRoot])
         let cold = try await collector.scan(at: now).liveRate
         try requireTPS(cold.state == .live && cold.tokensInWindow == 120
                        && cold.tps == 120.0 / Double(LiveRateSample.windowSeconds),
@@ -77,6 +69,78 @@ extension AntigravityUsageVerification {
         try requireTPS(expired.state == .zero && expired.tokensInWindow == 0
                        && expired.modelTokensInWindow.isEmpty,
                        "a completed Antigravity generation ages out of the fixed TPS window")
+    }
+
+    static func verifyRuntimeScannerRegressions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("antigravity-runtime-updates-" + UUID().uuidString, isDirectory: true)
+        defer {
+            do { try FileManager.default.removeItem(at: root) }
+            catch { NSLog("Antigravity runtime fixture cleanup failed: %@", String(describing: error)) }
+        }
+        let cliRoot = root.appendingPathComponent("antigravity-cli", isDirectory: true)
+        let database = try fixtureDatabase(in: cliRoot, name: "updates")
+        defer { sqlite3_close(database) }
+        let base = UInt64(Date().timeIntervalSince1970)
+        let now = Date(timeIntervalSince1970: Double(base))
+        let collector = try runtimeCollector(in: root, profiles: [cliRoot])
+        let model = "fixture-antigravity-update"
+
+        try insertGeneration(database, index: 1, response: "discarded-response", input: 100,
+                             model: model, createdAt: base - 3, responseOutput: 12,
+                             generationInterval: (base - 2)...(base - 1))
+        let original = try await collector.scan(at: now).liveRate
+        try requireTPS(original.tokensInWindow == 12, "the deleted-response fixture must first be observed")
+        try exec(database, "DELETE FROM gen_metadata WHERE idx=1; DELETE FROM steps WHERE idx=1;")
+        let deleted = try await collector.scan(at: now.addingTimeInterval(1)).liveRate
+        try requireTPS(deleted.state == .noData && deleted.latestSignalAt == nil,
+                       "deleting the only generation removes both output and signal freshness")
+
+        try insertGeneration(database, index: 32, response: "future-response", input: 100,
+                             model: model, createdAt: base + 13, responseOutput: 40,
+                             generationInterval: (base + 14)...(base + 15))
+        let tooEarly = try await collector.scan(at: now.addingTimeInterval(2)).liveRate
+        try requireTPS(tooEarly.state == .noData && tooEarly.latestSignalAt == nil,
+                       "output beyond the future tolerance cannot appear early")
+        let nowEligible = try await collector.scan(at: now.addingTimeInterval(16)).liveRate
+        try requireTPS(nowEligible.modelTokensInWindow == [model: 40]
+                       && nowEligible.latestSignalAt == now.addingTimeInterval(15),
+                       "a future generation becomes eligible without a SQLite revision change")
+
+        let burstCount: UInt64 = 300
+        let first = UInt64(33)
+        let last = first + burstCount - 1
+        let firstModel = "fixture-antigravity-burst-early"
+        let lastModel = "fixture-antigravity-burst-late"
+        let boundaryModels = [first: firstModel, last: lastModel]
+        for index in first...last {
+            try insertGeneration(database, index: index, response: "burst-\(index)", input: 100,
+                                 model: boundaryModels[index] ?? model, createdAt: base + 15, responseOutput: 1,
+                                 generationInterval: (base + 16)...(base + 17))
+        }
+        let immediate = try await collector.scan(at: now.addingTimeInterval(17)).liveRate
+        try requireTPS(immediate.modelTokensInWindow[lastModel] == 1,
+                       "the newest generation surfaces on the next poll during a burst")
+        let caughtUp = try await collector.scan(at: now.addingTimeInterval(18)).liveRate
+        let expectedModels = [model: 40 + Double(burstCount - 2), firstModel: 1, lastModel: 1]
+        try requireTPS(caughtUp.tokensInWindow == 40 + Double(burstCount)
+                       && caughtUp.modelTokensInWindow == expectedModels,
+                       "bounded scans must resume through every new generation when a burst exceeds one page")
+        let unchanged = try await collector.scan(at: now.addingTimeInterval(19)).liveRate
+        try requireTPS(unchanged.modelTokensInWindow == caughtUp.modelTokensInWindow,
+                       "a completed burst must not be added again on an unchanged database")
+    }
+
+    private static func runtimeCollector(in root: URL, profiles: [URL]) throws -> CodexRuntimeMetricsCollector {
+        let configuration = CodexRuntimeMetricsConfiguration(
+            sessionsDirectories: [], automationRoots: [], databaseURL: root.appendingPathComponent("pulse.sqlite"),
+            claudeSessionsDirectory: root.appendingPathComponent("claude-sessions", isDirectory: true),
+            claudeProjectsDirectory: root.appendingPathComponent("claude", isDirectory: true),
+            antigravityUsageRoots: profiles
+        )
+        return try CodexRuntimeMetricsCollector(
+            configuration: configuration, processScanner: NoRuntimeProcesses(), fileChangeMonitor: NoRuntimeFileChanges()
+        )
     }
 
     private static func requireTPS(_ value: Bool, _ message: String) throws {

@@ -513,10 +513,10 @@ private struct AgentCategoryCell: View {
 }
 
 /// 分类计数的统一格式化：默认 "active / total"，缺失以 — 占位，
-/// CLI 未开启（present=false）显示 "closed"。
+/// 已确认未开启的来源显示 "closed"。
 enum CategoryFormatting {
     static func value(for metric: RuntimeTaskCategoryMetric) -> String {
-        if !metric.present { return "closed" }
+        if !metric.present, metric.quality == .complete { return "closed" }
         let active = metric.activeTasks.map(String.init) ?? "—"
         let total = metric.totalTasks.map(String.init) ?? "—"
         return "\(active) / \(total)"

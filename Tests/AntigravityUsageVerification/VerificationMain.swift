@@ -22,6 +22,7 @@ struct AntigravityUsageVerification {
         try verifyPagination()
         try verifyCompactedReplays()
         try await verifyRuntimeTPS()
+        try await verifyRuntimeScannerRegressions()
         if ProcessInfo.processInfo.environment["AGENT_PULSE_VERIFY_LIVE_ANTIGRAVITY"] == "1" {
             try verifyLocalDatabases()
         }
@@ -244,7 +245,7 @@ struct AntigravityUsageVerification {
         return bytes
     }
 
-    private static func exec(_ database: OpaquePointer, _ sql: String) throws {
+    static func exec(_ database: OpaquePointer, _ sql: String) throws {
         guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else { throw CheckFailure.sqlite }
     }
 }
