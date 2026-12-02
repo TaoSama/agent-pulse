@@ -17,10 +17,11 @@ struct AntigravityUsageVerification {
     private static let fixtureModel = "fixture-model"
     private static let fixtureTime: UInt64 = 1_795_550_401
 
-    static func main() throws {
+    static func main() async throws {
         try verifyNativeDatabases()
         try verifyPagination()
         try verifyCompactedReplays()
+        try await verifyRuntimeTPS()
         if ProcessInfo.processInfo.environment["AGENT_PULSE_VERIFY_LIVE_ANTIGRAVITY"] == "1" {
             try verifyLocalDatabases()
         }
@@ -199,16 +200,22 @@ struct AntigravityUsageVerification {
 
     static func insertGeneration(
         _ database: OpaquePointer, index: UInt64, response: String, input: UInt64,
-        model: String = fixtureModel, createdAt: UInt64? = nil
+        model: String = fixtureModel, createdAt: UInt64? = nil,
+        responseOutput: UInt64 = 12, generationInterval: ClosedRange<UInt64>? = nil
     ) throws {
-        let usage = wire(2, input) + wire(3, 19) + wire(4, 5) + wire(5, 200)
-            + wire(9, 7) + wire(10, 12) + wire(11, Array(response.utf8))
+        let reasoning: UInt64 = 7
+        let usage = wire(2, input) + wire(3, responseOutput + reasoning) + wire(4, 5) + wire(5, 200)
+            + wire(9, reasoning) + wire(10, responseOutput) + wire(11, Array(response.utf8))
         let chat = wire(4, usage) + wire(22, Array(model.utf8)) + wire(28, [0xff, 0xff])
         let generation = wire(1, chat) + wire(2, varint(index))
-        let timestamp = wire(1, wire(1, createdAt ?? fixtureTime + index) + wire(2, 123_456_789))
+        var timing = wire(1, wire(1, createdAt ?? fixtureTime + index) + wire(2, 123_456_789))
+        if let generationInterval {
+            timing += wire(6, wire(1, generationInterval.lowerBound))
+            timing += wire(7, wire(1, generationInterval.upperBound))
+        }
         try exec(database, """
             BEGIN;
-            INSERT INTO steps VALUES (\(index), X'\(hex(timestamp))', X'ff');
+            INSERT INTO steps VALUES (\(index), X'\(hex(timing))', X'ff');
             INSERT INTO gen_metadata VALUES (\(index), X'\(hex(generation))');
             COMMIT;
             """)

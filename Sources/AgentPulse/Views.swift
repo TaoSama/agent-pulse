@@ -465,9 +465,9 @@ private struct RuntimeSourceGrid: View {
                 right: ("Claude Desktop", breakdown.claudeDesktop)
             )
             RuntimeSourceRow(
-                leftTitle: "Antigravity Desktop",
-                leftMetric: breakdown.antigravityDesktop,
-                right: ("Antigravity CLI", breakdown.antigravityCLI)
+                leftTitle: "Antigravity CLI",
+                leftMetric: breakdown.antigravityCLI,
+                right: ("Antigravity Desktop", breakdown.antigravityDesktop)
             )
         }
     }

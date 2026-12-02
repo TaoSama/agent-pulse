@@ -140,7 +140,8 @@ public final class MetricsStore: ObservableObject {
                 databaseURL: databaseURL,
                 claudeSessionsDirectory: configuration.claudeSessionsDirectory,
                 claudeProjectsDirectory: configuration.claudeProjectsDirectory,
-                antigravitySummaryDatabases: configuration.antigravitySummaryDatabases
+                antigravitySummaryDatabases: configuration.antigravitySummaryDatabases,
+                antigravityUsageRoots: configuration.antigravitySummaryDatabases.map { $0.deletingLastPathComponent() }
             ))
             initializationError = nil
         } catch {
